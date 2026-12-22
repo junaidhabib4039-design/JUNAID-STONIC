@@ -1,0 +1,165 @@
+name: Build JUNAID AI Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Compile Android Debug APK (SDK 35)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect Android project folder
+        shell: bash
+        run: |
+          if [ -f "android-app/settings.gradle.kts" ] || [ -f "android-app/settings.gradle" ]; then
+            APP_DIR="android-app"
+            APK_PATH="android-app/app/build/outputs/apk/debug/app-debug.apk"
+          elif [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
+            APP_DIR="."
+            APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          else
+            echo "::error::Could not find settings.gradle.kts in '.' or 'android-app/'."
+            ls -la
+            exit 1
+          fi
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
+          echo "Detected Android project at: $APP_DIR"
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK 35 & Build Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            SDK_ROOT="$HOME/android-sdk"
+          fi
+          mkdir -p "$SDK_ROOT"
+
+          SDKMGR="$(command -v sdkmanager || find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          if [ -z "$SDKMGR" ]; then
+            echo "Downloading Google Android command-line tools..."
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdline-tools.zip
+            rm -rf /tmp/cmdline-extract
+            unzip -q -o /tmp/cmdline-tools.zip -d /tmp/cmdline-extract
+            mkdir -p "$SDK_ROOT/cmdline-tools/latest"
+            cp -r /tmp/cmdline-extract/cmdline-tools/* "$SDK_ROOT/cmdline-tools/latest/"
+            rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-extract
+            SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            chmod +x "$SDKMGR"
+          fi
+
+          # Accept all Android SDK licenses
+          set +o pipefail
+          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          # Ensure required API 35 packages are installed
+          "$SDKMGR" --sdk_root="$SDK_ROOT" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "sdk.dir=$SDK_ROOT" > "$APP_DIR/local.properties"
+
+          echo "Android SDK ready at: $SDK_ROOT"
+          java -version
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+          cache-read-only: false
+
+      - name: Verify live character assets & manifest
+        shell: bash
+        run: |
+          for asset in live_spirit_character.png live_spirit_male.png; do
+            RES_CHAR="$APP_DIR/app/src/main/res/drawable-nodpi/$asset"
+            if [ ! -f "$RES_CHAR" ]; then
+              echo "::error::Missing live character asset at $RES_CHAR"
+              exit 1
+            fi
+            ls -lh "$RES_CHAR"
+          done
+          ls -lh "$APP_DIR/app/src/main/AndroidManifest.xml"
+
+      - name: Build Debug APK
+        working-directory: ${{ env.APP_DIR }}
+        shell: bash
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3584m -Dfile.encoding=UTF-8
+        run: |
+          set -o pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+
+          if [ -f "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x ./gradlew
+            BUILD_CMD="./gradlew"
+          else
+            BUILD_CMD="gradle"
+          fi
+
+          echo "Using Gradle command: $BUILD_CMD"
+          if ! "$BUILD_CMD" assembleDebug --no-daemon --console=plain --stacktrace 2>&1 | tee /tmp/gradle-build.log; then
+            echo "=== FAILURE SUMMARY ==="
+            grep -nE "^(e: |FAILURE:|\* What went wrong:|> |Caused by:)" /tmp/gradle-build.log | head -n 60 || true
+            exit 1
+          fi
+
+      - name: Verify Debug APK & Write Summary
+        shell: bash
+        run: |
+          if [ ! -s "$APK_PATH" ]; then
+            echo "::error::APK missing or empty at $APK_PATH"
+            find "$APP_DIR/app/build/outputs" -maxdepth 4 2>/dev/null || true
+            exit 1
+          fi
+          APK_SIZE="$(ls -lh "$APK_PATH" | awk '{print $5}')"
+          APK_SHA="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+          echo "Built APK: $APK_PATH ($APK_SIZE)"
+          {
+            echo "### JUNAID AI Android APK Built Successfully"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| Package | \`com.junaid.ai\` |"
+            echo "| Android SDK | API 35 (Min API 29 / Android 10+) |"
+            echo "| File | \`$APK_PATH\` |"
+            echo "| Size | \`$APK_SIZE\` |"
+            echo "| SHA-256 | \`$APK_SHA\` |"
+            echo ""
+            echo "Download **JunaidAI-debug-apk** from the **Artifacts** section below."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JunaidAI-debug-apk
+          path: ${{ env.APK_PATH }}
+          retention-days: 30
+          if-no-files-found: error
