@@ -165,6 +165,19 @@ jobs:
               open(p, 'w', encoding='utf-8').write(src.replace(old, new, 1))
           PY
           fi
+          A11Y_KT="$APP_DIR/app/src/main/java/com/junaid/ai/automation/JunaidAccessibilityService.kt"
+          if [ -f "$A11Y_KT" ] && grep -q 'node.text.orEmpty()' "$A11Y_KT"; then
+            echo "::warning::Older ZIP detected with CharSequence.orEmpty() in JunaidAccessibilityService.kt — applying compatibility fix before build."
+            python3 - "$A11Y_KT" <<'PY'
+          import sys
+          p = sys.argv[1]
+          src = open(p, encoding='utf-8').read()
+          old = '${node.text.orEmpty()} ${node.hintText.orEmpty()} ${node.contentDescription.orEmpty()}'
+          new = '${node.text?.toString().orEmpty()} ${node.hintText?.toString().orEmpty()} ${node.contentDescription?.toString().orEmpty()}'
+          if old in src:
+              open(p, 'w', encoding='utf-8').write(src.replace(old, new))
+          PY
+          fi
 
       - name: Build Debug APK
         working-directory: ${{ env.APP_DIR }}
