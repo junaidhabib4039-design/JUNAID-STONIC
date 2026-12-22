@@ -22,23 +22,63 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Detect Android project folder
+      - name: Detect Android project folder (supports ZIP & subfolders)
         shell: bash
         run: |
+          set -euo pipefail
+          APP_DIR=""
+
           if [ -f "android-app/settings.gradle.kts" ] || [ -f "android-app/settings.gradle" ]; then
             APP_DIR="android-app"
-            APK_PATH="android-app/app/build/outputs/apk/debug/app-debug.apk"
           elif [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
             APP_DIR="."
-            APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           else
-            echo "::error::Could not find settings.gradle.kts in '.' or 'android-app/'."
+            FOUND="$(find . -maxdepth 4 -not -path './.git/*' \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1 || true)"
+            if [ -n "$FOUND" ]; then
+              APP_DIR="$(dirname "$FOUND")"
+              APP_DIR="${APP_DIR#./}"
+            fi
+          fi
+
+          # If Boss uploaded the ZIP directly to GitHub, auto-extract the newest valid Android ZIP
+          if [ -z "$APP_DIR" ]; then
+            rm -rf .extracted-android
+            mkdir -p .extracted-android
+            SELECTED_ZIP=""
+            while IFS= read -r -d '' entry; do
+              zipf="${entry#* }"
+              if unzip -Z1 "$zipf" 2>/dev/null | grep -E 'settings\.gradle(\.kts)?$' >/dev/null; then
+                SELECTED_ZIP="$zipf"
+                break
+              fi
+            done < <(find . -maxdepth 3 -not -path './.git/*' -type f -name '*.zip' -printf '%T@ %p\0' | sort -z -rn)
+
+            if [ -n "$SELECTED_ZIP" ]; then
+              echo "Found Android ZIP archive: $SELECTED_ZIP — extracting..."
+              unzip -q -o "$SELECTED_ZIP" -d .extracted-android
+              FOUND="$(find .extracted-android -maxdepth 4 \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1 || true)"
+              if [ -n "$FOUND" ]; then
+                APP_DIR="$(dirname "$FOUND")"
+              fi
+            fi
+          fi
+
+          if [ -z "$APP_DIR" ]; then
+            echo "::error::Could not find settings.gradle.kts or any Android ZIP containing it."
             ls -la
             exit 1
           fi
+
+          if [ "$APP_DIR" = "." ]; then
+            APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          else
+            APK_PATH="$APP_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          fi
+
           echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
           echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
           echo "Detected Android project at: $APP_DIR"
+          echo "Expected APK output at: $APK_PATH"
 
       - name: Set up JDK 17 (Temurin)
         uses: actions/setup-java@v4
